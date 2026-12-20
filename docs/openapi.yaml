@@ -1,0 +1,717 @@
+openapi: 3.0.3
+
+info:
+  title: Chat 服务 API
+  version: 0.0.1-SNAPSHOT
+  description: |
+    Chat 服务提供一对一会话的文本消息、图片消息、会话列表和历史记录接口。
+
+    - 所有 HTTP 接口都使用 `accessToken` 请求头认证。
+    - 时间字段的格式为 `yyyy-MM-dd HH:mm:ss`，时区为东八区。
+    - 参数无效返回 400，令牌无效或没有权限返回 403，图片上传服务失败返回 502。
+    - 消息保存成功后，服务端通过 WebSocket 推送事件。WebSocket 的连接方法和事件格式见 `x-websocket` 扩展。
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: 本地开发地址。生产环境必须使用 HTTPS。
+
+tags:
+  - name: 消息
+    description: 发送文本消息和图片消息。
+  - name: 会话
+    description: 查询会话列表、聊天记录和删除会话。
+
+security:
+  - accessToken: []
+
+paths:
+  /talk/message/text:
+    post:
+      tags:
+        - 消息
+      summary: 发送文本消息
+      operationId: sendTextMessage
+      description: |
+        校验发送者和接收者身份，保存文本消息并更新会话列表。
+
+        消息保存成功后，服务端向在线的发送者和接收者推送 `event_talk` 事件。
+        如果这是新会话，服务端会先推送 `event_talk_list` 事件。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TalkMessageTextRequest'
+            examples:
+              textMessage:
+                summary: 发送文本消息
+                value:
+                  receiver_id: "111"
+                  talk_type: 1
+                  text: "Test"
+      responses:
+        '200':
+          description: 消息发送成功。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommonResponse'
+              examples:
+                success:
+                  summary: 发送成功
+                  value:
+                    code: 200
+                    message: "OK"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /talk/message/image:
+    post:
+      tags:
+        - 消息
+      summary: 发送图片消息
+      operationId: sendImageMessage
+      description: |
+        校验请求参数和图片文件，调用受信任的 HTTPS 上传服务，再保存图片消息。
+
+        文件为空或读取失败时返回 400。上传服务未配置、调用失败或返回无效结果时返回 502。
+        消息保存成功后，服务端向在线用户推送图片消息的 `event_talk` 事件。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - receiver_id
+                - talk_type
+                - image
+              properties:
+                receiver_id:
+                  type: string
+                  description: 接收者的 ID。
+                  minLength: 1
+                  maxLength: 20
+                  pattern: '^[a-z0-9_-]{1,20}$'
+                  example: "111"
+                talk_type:
+                  type: integer
+                  description: 会话类型，固定为 1。
+                  enum:
+                    - 1
+                  example: 1
+                image:
+                  type: string
+                  format: binary
+                  description: 图片文件。文件不能为空，大小不能超过 1 MiB（1,048,576 字节）。
+      responses:
+        '200':
+          description: 图片消息发送成功。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommonResponse'
+              examples:
+                success:
+                  summary: 发送成功
+                  value:
+                    code: 200
+                    message: "OK"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+
+  /talk/list/{limit}:
+    get:
+      tags:
+        - 会话
+      summary: 获取会话列表
+      operationId: getTalkList
+      description: |
+        返回当前用户的会话列表。会话按最新消息的时间和消息 ID 倒序排列。
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: 查询成功。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TalkListResponse'
+              examples:
+                talkList:
+                  summary: 会话列表
+                  value:
+                    code: 200
+                    data:
+                      - avatar: ""
+                        id: "12"
+                        msg_text: "示例消息"
+                        name: ""
+                        receiver_id: "2"
+                        updated_at: "2022-08-03 17:25:43"
+                        talk_type: 1
+                      - avatar: ""
+                        id: "13"
+                        msg_text: "示例消息"
+                        name: ""
+                        receiver_id: "3"
+                        updated_at: "2022-08-03 17:25:21"
+                        talk_type: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /talk/records/{record_id}/{receiver_id}/{talk_type}/{limit}:
+    get:
+      tags:
+        - 会话
+      summary: 获取聊天记录
+      operationId: getTalkRecords
+      description: |
+        按时间和消息 ID 倒序返回当前会话的一页历史消息。
+
+        `record_id` 为 0 时返回最新一页。`record_id` 不为 0 时从该记录开始向前读取，结果包含该记录。
+        跨会话游标返回空页。
+      parameters:
+        - name: record_id
+          in: path
+          required: true
+          description: 消息游标。为 0 时取最新一页；不为 0 时从该消息 ID 开始向前取一页。
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            example: 0
+        - $ref: '#/components/parameters/ReceiverId'
+        - name: talk_type
+          in: path
+          required: true
+          description: 会话类型，固定为 1。
+          schema:
+            type: integer
+            format: int32
+            enum:
+              - 1
+            example: 1
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: 查询成功。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TalkRecordsResponse'
+              examples:
+                talkRecords:
+                  summary: 聊天记录
+                  value:
+                    code: 200
+                    message: "OK"
+                    data:
+                      limit: 50
+                      record_id: 217321
+                      rows:
+                        - avatar: ""
+                          content: "600"
+                          created_at: "2022-08-02 14:03:50"
+                          id: 357331
+                          msg_type: 1
+                          nickname: ""
+                          receiver_id: "600"
+                          talk_type: 1
+                          user_id: "600"
+                        - avatar: ""
+                          content: "600"
+                          created_at: "2022-08-02 12:13:59"
+                          id: 217321
+                          msg_type: 1
+                          nickname: ""
+                          receiver_id: "600"
+                          talk_type: 1
+                          user_id: "600"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /talk/delete:
+    post:
+      tags:
+        - 会话
+      summary: 删除会话
+      operationId: deleteTalk
+      description: |
+        删除当前用户的会话。请求体使用会话列表返回的 `id`。
+
+        删除操作会从双方的会话列表中移除该会话，但保留历史消息。
+        双方下一次发送消息时，会话会重新出现在列表中。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TalkDeleteRequest'
+            examples:
+              deleteTalk:
+                summary: 删除会话
+                value:
+                  list_id: "123"
+      responses:
+        '200':
+          description: 删除成功。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommonResponse'
+              examples:
+                success:
+                  summary: 删除成功
+                  value:
+                    code: 200
+                    message: "OK"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+components:
+  securitySchemes:
+    accessToken:
+      type: apiKey
+      in: header
+      name: accessToken
+      description: |
+        用户访问令牌。服务端通过环境变量 `CHAT_ACCESS_TOKENS` 配置可用令牌。
+        未配置时服务拒绝全部请求。修改配置后需要重启服务。
+
+  parameters:
+    PageLimit:
+      name: limit
+      in: path
+      required: true
+      description: 返回数量或每页记录数上限，范围为 1 至 100。
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 100
+        example: 50
+
+    ReceiverId:
+      name: receiver_id
+      in: path
+      required: true
+      description: 对方用户或商家的 ID。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 20
+        pattern: '^[a-z0-9_-]{1,20}$'
+        example: "600"
+
+  responses:
+    BadRequest:
+      description: 请求头、参数或请求体无效，或者图片文件不符合要求。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CommonResponse'
+          examples:
+            badRequest:
+              summary: 请求错误
+              value:
+                code: 400
+                message: "Bad Request"
+
+    Forbidden:
+      description: 令牌无效，或者当前用户无权操作目标会话。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CommonResponse'
+          examples:
+            forbidden:
+              summary: 认证失败或没有权限
+              value:
+                code: 403
+                message: "Forbidden"
+
+    BadGateway:
+      description: 图片上传服务不可用，或者返回结果无效。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CommonResponse'
+          examples:
+            badGateway:
+              summary: 上传服务错误
+              value:
+                code: 502
+                message: "Bad Gateway"
+
+  schemas:
+    CommonResponse:
+      type: object
+      description: 通用响应。
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: 状态码。
+          example: 200
+        message:
+          type: string
+          description: 状态说明。
+          example: "OK"
+
+    TalkMessageTextRequest:
+      type: object
+      description: 发送文本消息请求。
+      required:
+        - receiver_id
+        - talk_type
+        - text
+      properties:
+        receiver_id:
+          type: string
+          description: 接收者的 ID。
+          minLength: 1
+          maxLength: 20
+          pattern: '^[a-z0-9_-]{1,20}$'
+          example: "111"
+        talk_type:
+          type: integer
+          description: 会话类型，固定为 1。
+          enum:
+            - 1
+          example: 1
+        text:
+          type: string
+          description: 消息文本。文本不能为空或仅含空白，按 UTF-8 编码后最多 65,535 字节。
+          minLength: 1
+          example: "Test"
+
+    TalkDeleteRequest:
+      type: object
+      description: 删除会话请求。
+      required:
+        - list_id
+      properties:
+        list_id:
+          type: string
+          description: 会话列表返回的会话 ID。
+          minLength: 1
+          maxLength: 40
+          example: "123"
+
+    TalkListResponse:
+      type: object
+      description: 会话列表响应。
+      required:
+        - code
+        - data
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: 状态码。
+          example: 200
+        data:
+          type: array
+          description: 会话摘要列表。
+          items:
+            $ref: '#/components/schemas/TalkListData'
+
+    TalkListData:
+      type: object
+      description: 会话摘要。
+      required:
+        - avatar
+        - id
+        - msg_text
+        - name
+        - receiver_id
+        - updated_at
+        - talk_type
+      properties:
+        avatar:
+          type: string
+          description: 对方头像。
+          example: ""
+        id:
+          type: string
+          description: 会话 ID，可作为删除接口的 list_id。
+          example: "12"
+        msg_text:
+          type: string
+          description: 最新消息摘要。图片消息显示为 `[图片]`。
+          example: "示例消息"
+        name:
+          type: string
+          description: 对方名称。
+          example: ""
+        receiver_id:
+          type: string
+          description: 对方 ID。
+          example: "2"
+        updated_at:
+          type: string
+          description: 最后更新时间，格式为 yyyy-MM-dd HH:mm:ss，时区为东八区。
+          example: "2022-08-03 17:25:43"
+        talk_type:
+          type: integer
+          description: 会话类型，固定为 1。
+          enum:
+            - 1
+          example: 1
+
+    TalkRecordsResponse:
+      type: object
+      description: 聊天记录响应。
+      required:
+        - code
+        - message
+        - data
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: 状态码。
+          example: 200
+        message:
+          type: string
+          description: 状态说明。
+          example: "OK"
+        data:
+          $ref: '#/components/schemas/TalkRecordsData'
+
+    TalkRecordsData:
+      type: object
+      description: 历史消息分页数据。
+      required:
+        - limit
+        - record_id
+        - rows
+      properties:
+        limit:
+          type: integer
+          format: int64
+          description: 本次请求的每页记录数上限。
+          example: 50
+        record_id:
+          type: integer
+          format: int32
+          description: 本页最后一条记录的 ID。空页时为 0。
+          example: 217321
+        rows:
+          type: array
+          description: 按时间和消息 ID 倒序排列的消息记录。
+          items:
+            $ref: '#/components/schemas/MessageData'
+
+    MessageData:
+      type: object
+      description: |
+        消息数据。文本消息包含 content，图片消息包含 file。
+        值为 null 的字段不会出现在 JSON 中。
+      required:
+        - avatar
+        - created_at
+        - id
+        - msg_type
+        - nickname
+        - receiver_id
+        - talk_type
+        - user_id
+      properties:
+        avatar:
+          type: string
+          description: 发送者头像。
+          example: ""
+        content:
+          type: string
+          description: 文本消息正文。仅文本消息返回。
+          example: "消息文本"
+        file:
+          $ref: '#/components/schemas/MessageFile'
+        created_at:
+          type: string
+          description: 消息创建时间，格式为 yyyy-MM-dd HH:mm:ss，时区为东八区。
+          example: "2022-08-04 13:41:49"
+        id:
+          type: integer
+          format: int32
+          description: 消息 ID。
+          example: 421970
+        msg_type:
+          type: integer
+          description: 消息类型。1 为文本，2 为图片，3 为卡片。
+          enum:
+            - 1
+            - 2
+            - 3
+          example: 1
+        nickname:
+          type: string
+          description: 发送者昵称。
+          example: ""
+        receiver_id:
+          type: string
+          description: 接收者 ID。
+          example: "222"
+        talk_type:
+          type: integer
+          description: 会话类型，固定为 1。
+          enum:
+            - 1
+          example: 1
+        user_id:
+          type: string
+          description: 发送者 ID。
+          example: "111"
+
+    MessageFile:
+      type: object
+      description: 图片文件信息。
+      required:
+        - url
+      properties:
+        url:
+          type: string
+          description: 图片地址。
+          example: "/images/example.png"
+
+    HeartBeatRequest:
+      type: object
+      description: WebSocket 心跳请求。
+      required:
+        - event
+      properties:
+        event:
+          type: string
+          description: 事件名称，固定为 heartbeat。
+          enum:
+            - heartbeat
+          example: "heartbeat"
+
+    HeartBeatResponse:
+      type: object
+      description: WebSocket 心跳响应。
+      required:
+        - event
+        - content
+      properties:
+        event:
+          type: string
+          description: 事件名称，固定为 heartbeat。
+          enum:
+            - heartbeat
+          example: "heartbeat"
+        content:
+          type: string
+          description: 心跳响应内容，固定为 pong。
+          enum:
+            - pong
+          example: "pong"
+
+    EventTalk:
+      type: object
+      description: WebSocket 聊天消息事件。
+      required:
+        - event
+        - content
+      properties:
+        event:
+          type: string
+          description: 事件名称，固定为 event_talk。
+          enum:
+            - event_talk
+          example: "event_talk"
+        content:
+          $ref: '#/components/schemas/EventTalkContent'
+
+    EventTalkContent:
+      type: object
+      description: 聊天消息事件内容。
+      required:
+        - data
+        - receiver_id
+        - sender_id
+        - talk_type
+      properties:
+        data:
+          $ref: '#/components/schemas/MessageData'
+        receiver_id:
+          type: string
+          description: 接收者 ID。
+          example: "222"
+        sender_id:
+          type: string
+          description: 发送者 ID。
+          example: "111"
+        talk_type:
+          type: integer
+          description: 会话类型，固定为 1。
+          enum:
+            - 1
+          example: 1
+
+    EventTalkList:
+      type: object
+      description: WebSocket 会话列表更新事件。
+      required:
+        - event
+        - content
+      properties:
+        event:
+          type: string
+          description: 事件名称，固定为 event_talk_list。
+          enum:
+            - event_talk_list
+          example: "event_talk_list"
+        content:
+          $ref: '#/components/schemas/TalkListData'
+
+x-websocket:
+  url: wss://chat.example.invalid/chat
+  description: |
+    WebSocket 接口只用于接收消息事件和心跳响应。发送消息、查询历史和删除会话使用 HTTP 接口。
+  handshake:
+    header: accessToken
+    description: |
+      握手请求头必须包含一个非空的用户访问令牌。
+      令牌缺失、无效或重复时，服务端关闭连接。
+  clientMessages:
+    heartbeat:
+      description: |
+        客户端可以发送心跳请求。其他格式的消息或未知事件会被忽略，连接保持打开。
+      payload:
+        $ref: '#/components/schemas/HeartBeatRequest'
+  serverMessages:
+    - event: heartbeat
+      description: 服务端对心跳请求的响应。
+      payload:
+        $ref: '#/components/schemas/HeartBeatResponse'
+    - event: event_talk
+      description: |
+        消息保存成功后，服务端向在线的发送者和接收者推送。
+        如果消息创建了新会话，或已删除的会话因新消息重新出现，服务端会先推送 event_talk_list。
+      payload:
+        $ref: '#/components/schemas/EventTalk'
+    - event: event_talk_list
+      description: 新会话创建或已删除会话重新出现时，服务端向双方推送。
+      payload:
+        $ref: '#/components/schemas/EventTalkList'
+  notes:
+    - 单进程内每个账号只保留最新的一条 WebSocket 连接，新连接会替换旧连接。
+    - 值为 null 的字段不会出现在 JSON 中。文本消息只带 content，图片消息只带 file。
